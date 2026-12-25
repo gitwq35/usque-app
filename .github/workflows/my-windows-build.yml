@@ -1,0 +1,117 @@
+name: My Windows x64 build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CMAKE_GENERATOR: Ninja
+  FLUTTER_COMMIT: 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+  FLUTTER_VERSION: 3.44.7
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+
+      - name: Install Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Flutter
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $flutter = Join-Path $env:RUNNER_TEMP "flutter"
+          git init $flutter
+          git -C $flutter remote add origin https://github.com/flutter/flutter.git
+          git -C $flutter fetch --depth 1 origin "refs/tags/$($env:FLUTTER_VERSION):refs/tags/$($env:FLUTTER_VERSION)"
+          git -C $flutter checkout --detach "refs/tags/$($env:FLUTTER_VERSION)"
+          if ((git -C $flutter rev-parse HEAD) -ne $env:FLUTTER_COMMIT) { throw "Flutter revision mismatch." }
+          (Join-Path $flutter "bin") | Out-File -FilePath $env:GITHUB_PATH -Append
+          "USQUE_FLUTTER_ROOT=$flutter" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install Rust and native tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          rustup target add x86_64-pc-windows-msvc
+          $sdk = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { $env:ANDROID_HOME }
+          & (Join-Path $sdk "cmdline-tools\latest\bin\sdkmanager.bat") "ndk;29.0.14206865" "cmake;3.22.1"
+          $escape = { param([string]$v) $v.Replace("\", "\\").Replace(":", "\:") }
+          Set-Content apps/usque_gui/android/local.properties @(
+            "sdk.dir=$(& $escape $sdk)"
+            "flutter.sdk=$(& $escape $env:USQUE_FLUTTER_ROOT)"
+          ) -Encoding utf8NoBOM
+
+      - name: Build Rust engine and agent
+        shell: pwsh
+        run: ./tool/build_windows_rust_release.ps1 -Variant x64-v2
+
+      # Use the upstream patched Flutter engine if it is still downloadable.
+      # Otherwise fall back to the standard Flutter engine.
+      - name: Try to restore patched Flutter engine
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "engine-package"
+          $text = python tool/flutter_windows_engine_package.py restore --architecture x64 --destination $dir
+          if ($LASTEXITCODE -ne 0) { throw "Engine restore failed." }
+          if (($text -join "`n" | ConvertFrom-Json).restored) {
+            "USQUE_FLUTTER_ENGINE_ROOT=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
+            Write-Output "Patched engine restored."
+          } else {
+            Write-Output "::warning::Patched engine not available, using the standard engine."
+          }
+
+      - name: Build Flutter app
+        working-directory: apps/usque_gui
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $engineArgs = @()
+          if ($env:USQUE_FLUTTER_ENGINE_ROOT) {
+            $src = Join-Path $env:USQUE_FLUTTER_ENGINE_ROOT "flutter/engine/src"
+            $name = (Get-Content ../../tool/flutter_windows_engine_manifest.json -Raw | ConvertFrom-Json).architectures.x64
+            $engineArgs = @("--local-engine-src-path=$src", "--local-engine=$name", "--local-engine-host=$name")
+          }
+          flutter config --enable-windows-desktop
+          flutter --suppress-analytics @engineArgs pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pub get failed." }
+          & ../../tool/prepare_windows_plugin_junctions.ps1 -FlutterProject .
+          flutter --suppress-analytics @engineArgs build windows --release --no-pub
+          if ($LASTEXITCODE -ne 0) { throw "Flutter build failed." }
+
+      - name: Package, self-sign and create installer
+        shell: pwsh
+        run: ./tool/build_windows_local_validation.ps1 -Variant x64-v2 -Version 0.4.0 -BuildLabel mybuild
+
+      - name: Upload installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: usque-windows-x64-installer
+          path: dist/windows/*.msi
+          if-no-files-found: error
+          retention-days: 30
