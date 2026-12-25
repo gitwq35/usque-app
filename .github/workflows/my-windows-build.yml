@@ -1,4 +1,4 @@
-name: My Windows x64 build
+name: My Usque Windows x64
 
 on:
   workflow_dispatch:
@@ -29,6 +29,98 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12.10"
+
+      - name: Rename the app to My Usque (separate identity from the original)
+        shell: python
+        run: |
+          import pathlib, re, sys, uuid
+
+          NAME = "My Usque"
+          roots = ["crates", "apps/usque_gui/lib", "apps/usque_gui/windows", "packaging/windows"]
+          files = [p for r in roots for p in pathlib.Path(r).rglob("*")
+                   if p.is_file() and p.suffix in {".rs", ".dart", ".cpp", ".h", ".rc", ".wxs", ".wxl"}]
+          files += [pathlib.Path("tool/build_windows_msi.ps1"), pathlib.Path("tool/verify_windows_msi.ps1")]
+
+          # Installer identity: every GUID of the MSI gets a new, stable value.
+          guid_re = r"[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}"
+          wxs = pathlib.Path("packaging/windows/Usque.wxs").read_text(encoding="utf-8-sig")
+          guids = {g.lower(): str(uuid.uuid5(uuid.NAMESPACE_URL, "my-usque/" + g.lower()))
+                   for g in re.findall(r'(?:UpgradeCode|Guid)="(' + guid_re + r')"', wxs)}
+
+          def new_guid(m):
+              old = m.group(0)
+              new = guids.get(old.lower())
+              if new is None:
+                  return old
+              return new.upper() if old == old.upper() else new
+
+          plain = [
+              ("io.github.georgexie2333", "io.github.gitwq35"),   # pipes, credentials, settings
+              ('"UsqueAgent"', '"MyUsqueAgent"'), ("'UsqueAgent'", "'MyUsqueAgent'"),
+              ('"Usque"', f'"{NAME}"'), ("'Usque'", f"'{NAME}'"),
+              ('"Usque-', '"MyUsq-'),                             # network adapter prefix (same length)
+              ("pathSeparator}Usque'", "pathSeparator}" + NAME + "'"),
+              ('"Usque $', f'"{NAME} $'),
+              ('"Usque Agent"', f'"{NAME} Agent"'),
+              ("Usque Kill Switch", f"{NAME} Kill Switch"),
+              ('L"Usque - "', f'L"{NAME} - "'),
+              ('L"Usque.lnk"', f'L"{NAME}.lnk"'),
+              ("UsqueProxyOwnerV1", "MyUsqueProxyOwnerV1"),
+              ('"Usque.Windows.', '"MyUsque.Windows.'),
+          ]
+          # Path segments such as [LocalAppDataFolder]Usque\config.json or company\Usque.
+          segment = re.compile(r"(?<=[\\\]])Usque(?![\w.-])")
+          registry = re.compile(r"(Software\\+(?:Microsoft\\+Windows\\+CurrentVersion\\+Uninstall\\+)?)Usque(?![\w.])")
+
+          def edit(path, old, new):
+              p = pathlib.Path(path)
+              text = p.read_bytes().decode("utf-8")
+              if old not in text:
+                  sys.exit(f"rebrand: '{old}' not found in {path}")
+              p.write_bytes(text.replace(old, new).encode("utf-8"))
+
+          changed = 0
+          for p in files:
+              raw = p.read_bytes()
+              try:
+                  text = raw.decode("utf-8")
+              except UnicodeDecodeError:
+                  continue
+              before = text
+              for a, b in plain:
+                  text = text.replace(a, b)
+              text = registry.sub(lambda m: m.group(1) + NAME, text)
+              text = segment.sub(NAME, text)
+              text = re.sub(guid_re, new_guid, text)
+              if text != before:
+                  p.write_bytes(text.encode("utf-8"))
+                  changed += 1
+
+          # Firewall (WFP) identifiers must differ, otherwise the two apps touch each other's rules.
+          wfp_re = re.compile(r"0x([0-9a-f]{8})(?=_[0-9a-f]{4}_)")
+          for path in ["crates/usque-agent/src/journal.rs", "crates/usque-agent/src/windows/wfp.rs"]:
+              p = pathlib.Path(path)
+              text, n = wfp_re.subn(lambda m: "0x%08x" % (int(m.group(1), 16) ^ 0x5A5A5A5A),
+                                    p.read_bytes().decode("utf-8"))
+              if not n:
+                  sys.exit(f"rebrand: no WFP keys in {path}")
+              p.write_bytes(text.encode("utf-8"))
+
+          # Different default proxy ports so both apps can listen at once.
+          config = "crates/usque-core/src/config/mod.rs"
+          for host in ["SocketAddr::from(([127, 0, 0, 1], {})),", "SocketAddr::new(Ipv6Addr::LOCALHOST.into(), {}),"]:
+              edit(config, host.format(1080), host.format(1090))
+              edit(config, host.format(8080), host.format(8090))
+          models = "apps/usque_gui/lib/models/app_models.dart"
+          edit(models, "this.socksPort = 1080,", "this.socksPort = 1090,")
+          edit(models, "this.httpPort = 8080,", "this.httpPort = 8090,")
+
+          # A name with a space is stored as "short|long" inside the MSI tables.
+          verify = "tool/verify_windows_msi.ps1"
+          edit(verify, "$installDirectory.DefaultDir ", "($installDirectory.DefaultDir -split '\\|')[-1] ")
+          edit(verify, "$shortcut.Name ", "($shortcut.Name -split '\\|')[-1] ")
+
+          print(f"rebrand: {changed} files changed, {len(guids)} installer GUIDs replaced")
 
       - name: Install Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -106,12 +198,12 @@ jobs:
 
       - name: Package, self-sign and create installer
         shell: pwsh
-        run: ./tool/build_windows_local_validation.ps1 -Variant x64-v2 -Version 0.4.0 -BuildLabel mybuild
+        run: ./tool/build_windows_local_validation.ps1 -Variant x64-v2 -Version 0.4.0 -BuildLabel my-usque
 
       - name: Upload installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: usque-windows-x64-installer
+          name: my-usque-windows-x64-installer
           path: dist/windows/*.msi
           if-no-files-found: error
           retention-days: 30
