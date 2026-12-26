@@ -122,6 +122,80 @@ jobs:
 
           print(f"rebrand: {changed} files changed, {len(guids)} installer GUIDs replaced")
 
+      - name: Install Pillow
+        run: python -m pip install pillow
+
+      - name: Blue theme and icons, no update checks
+        shell: python
+        run: |
+          import pathlib, re, sys
+          from PIL import Image
+
+          APP = pathlib.Path("apps/usque_gui")
+
+          def patch(path, old, new, count=1, regex=False):
+              p = pathlib.Path(path)
+              text = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+              pattern = old if regex else re.escape(old)
+              repl = new if regex else (lambda m: new)
+              text, n = re.subn(pattern, repl, text, flags=re.S)
+              if n < 1 or (count and n != count):
+                  sys.exit(f"customize: expected {count} match(es) of {old!r} in {path}, got {n}")
+              p.write_bytes(text.encode("utf-8"))
+
+          # 1) No update checks at all, and no update controls in Settings.
+          controller = APP / "lib/state/app_controller.dart"
+          patch(controller, r"(Future<void> _checkForUpdates\(\{\s*required bool manual,\s*required bool silent,\s*\}\) async \{\n)",
+                r"\1    return; // My Usque: update checks are disabled.\n", regex=True)
+          patch(APP / "lib/screens/settings_screen.dart",
+                r"[ \t]*ContentSection\(\s*padding: RowInsets\.tile\.copyWith\(bottom: 12\),\s*children: <Widget>\[\s*"
+                r"SwitchListTile\((?:(?!ContentSection).)*?_UpdateActions\(controller: controller\),\s*\],\s*\),\n",
+                "", regex=True)
+
+          # 2) Orange -> fairly dark blue (the black background stays).
+          colors = {
+              "C2500C": "1E4E8C", "FFA45C": "3A74C0", "FFE7D6": "D9E6F7", "5C2200": "0B2A52",
+              "441800": "FFFFFF", "6B2C00": "17365F", "FFDBC4": "D6E5FF", "FFB783": "8FB6EA",
+              "FFEDDD": "E3EDFA", "2A1A0E": "0F1B2E", "7A5A3C": "44597A", "D9C3AC": "ACBFD9",
+              "3B2712": "12233B", "F3E8DC": "DCE6F3", "2E241A": "1A222E", "1C120A": "0A111C",
+              "FFF3E8": "E8F0FB",
+          }
+          for path in [APP / "lib/core/usque_theme.dart", APP / "lib/screens/onboarding_screen.dart",
+                       pathlib.Path("packaging/windows/setup/tokens.json")]:
+              text = path.read_bytes().decode("utf-8")
+              for old, new in colors.items():
+                  text = re.sub(r"(0xFF|#)" + old, lambda m: m.group(1) + new, text)
+              path.write_bytes(text.encode("utf-8"))
+
+          # 3) Icons: keep the shape, change orange to the same blue.
+          OLD_FILL, OLD_LINE = (194, 80, 12), (245, 244, 241)
+          NEW_FILL, NEW_LINE = (30, 78, 140), (245, 244, 241)
+          delta = [l - f for l, f in zip(OLD_LINE, OLD_FILL)]
+          norm = sum(d * d for d in delta)
+
+          def recolor(image):
+              image = image.convert("RGBA")
+              out = []
+              for r, g, b, a in image.getdata():
+                  t = sum((c - f) * d for c, f, d in zip((r, g, b), OLD_FILL, delta)) / norm
+                  t = min(1.0, max(0.0, t))
+                  out.append(tuple(round(f + (l - f) * t) for f, l in zip(NEW_FILL, NEW_LINE)) + (a,))
+              image.putdata(out)
+              return image
+
+          light = APP / "assets/branding/usque-ui-icon.png"
+          icon = recolor(Image.open(light))
+          icon.save(light)
+          icon.save(APP / "assets/branding/usque-ui-icon-dark.png")
+
+          master = recolor(Image.open("assets/branding/usque-app-icon.png"))
+          master.save("assets/branding/usque-app-icon.png")
+          sizes = [(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
+          for ico in ["assets/branding/usque-app-icon.ico", APP / "windows/runner/resources/app_icon.ico"]:
+              master.save(ico, format="ICO", sizes=sizes)
+
+          print("customize: updates disabled, theme and icons are blue")
+
       - name: Install Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
