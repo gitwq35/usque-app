@@ -19,6 +19,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 120
     steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -378,6 +381,9 @@ jobs:
                   let registration_url = self.registration_url(None)?;
                   let registered: AccountData = self
           ''')
+
+      - name: Upstream proxy, dark yellow theme, no WARP text
+        run: git apply --verbose nowarp.patch
 
       - name: Install Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
